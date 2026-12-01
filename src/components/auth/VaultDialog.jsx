@@ -1,6 +1,6 @@
 import React from 'react';
 import { X, LockKeyhole } from 'lucide-react';
-import { SetupForm, UnlockForm } from './Setup.jsx';
+import { BiometricEnrollForm, SetupForm, UnlockForm } from './Setup.jsx';
 
 export default function VaultDialog({
   modal,
@@ -16,6 +16,7 @@ export default function VaultDialog({
   draft,
   setDraft,
   notify,
+  biometric,
 }) {
   return (
     <>
@@ -44,9 +45,11 @@ export default function VaultDialog({
                 ? 'Your Data is Encrypted'
                 : modal === 'delete'
                   ? 'Delete this item?'
-                  : record
-                    ? 'Unlock your vault'
-                    : 'Set up your local vault'}
+                  : modal === 'biometric'
+                    ? 'Turn on biometric unlock'
+                    : record
+                      ? 'Unlock your vault'
+                      : 'Set up your local vault'}
             </h2>
             {modal === 'encryption' ? (
               <>
@@ -89,8 +92,21 @@ export default function VaultDialog({
                   Delete item
                 </button>
               </>
+            ) : modal === 'biometric' ? (
+              <BiometricEnrollForm
+                onSubmit={biometric.enable}
+                onContinue={biometric.continueEnrollment}
+                working={biometric.task === 'enroll'}
+                confirming={biometric.task === 'enroll-confirm'}
+                error={biometric.error}
+              />
             ) : record && ready ? (
-              <UnlockForm onSubmit={enter} busy={busy} error={error} />
+              <UnlockForm
+                onSubmit={enter}
+                busy={busy}
+                error={error}
+                biometric={biometric}
+              />
             ) : !record && ready ? (
               <SetupForm onSubmit={enter} busy={busy} error={error} />
             ) : (

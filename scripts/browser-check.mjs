@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { chromium, expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 await mkdir('tmp', { recursive: true });
-const baseURL = process.env.TEST_BASE_URL || 'http://127.0.0.1:5173';
+const baseURL = process.env.TEST_BASE_URL || 'http://localhost:5173';
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 const context = await browser.newContext({
   viewport: { width: 1600, height: 1000 },
