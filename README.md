@@ -294,15 +294,6 @@ Other differences from the reference:
 - **Per-item protection:** the reference can require the vault password before opening an individual card. This app protects the whole vault with the master password and automatic lock.
 - **Autofill:** the reference runs as a browser extension. This app demonstrates autofill only on local practice login and checkout pages.
 
-## Submission checklist
-
-- [ ] Review the source and verify secure randomness as a team.
-- [ ] Complete the 3–5 page report covering design choices, randomness, and comparison with Avast.
-- [ ] Review and finalize the AI usage statement.
-- [ ] Prepare the in-class presentation and demonstration.
-- [ ] Check submission files and remove or redact sensitive reference screenshots before sharing.
-
-The README explains the implementation; it does not replace the required report or presentation.
 
 ## Technical references
 
