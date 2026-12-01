@@ -12,7 +12,21 @@ import {
   generatePassword,
   entropy,
 } from './lib/security/generator.js';
-import { deriveKey, seal, unseal } from './lib/security/vaultCrypto.js';
+import {
+  deriveKey,
+  seal,
+  unseal,
+  isValidEnrollment,
+  parseEnrollment,
+} from './lib/security/vaultCrypto.js';
+import {
+  BiometricError,
+  biometricMessage,
+  createEnrollment,
+  detectBiometricSupport,
+  enrollmentMessage,
+  recoverVaultKey,
+} from './lib/security/biometric.js';
 import { readVault, writeVault } from './lib/storage/vaultStore.js';
 
 import AutofillDemo from './components/demo/AutofillDemo.jsx';
@@ -37,10 +51,27 @@ export default function App() {
   const [walletMenu, setWalletMenu] = useState(false),
     [visibleField, setVisibleField] = useState(null),
     [sortAscending, setSortAscending] = useState(true);
+  // Biometric unlock state. support: checking | available | unavailable.
+  const [biometricSupport, setBiometricSupport] = useState({
+      status: 'checking',
+      reason: '',
+      caution: '',
+    }),
+    [biometricTask, setBiometricTask] = useState(null),
+    [biometricError, setBiometricError] = useState(''),
+    // Shown in Settings when setup stopped after a passkey was created.
+    [biometricNotice, setBiometricNotice] = useState('');
   const timer = useRef(),
     keyRef = useRef(null),
     savingRef = useRef(false),
-    pendingGenerated = useRef(null);
+    pendingGenerated = useRef(null),
+    // Changes on every lock and unlock so late async results can detect
+    // that the session they started in has ended.
+    sessionRef = useRef(0),
+    // The one outstanding biometric operation: { kind, controller }.
+    biometricOp = useRef(null),
+    // Pending "Continue" click for a follow-up enrollment ceremony.
+    followUp = useRef(null);
   keyRef.current = key;
   useEffect(() => {
     if (!modal) pendingGenerated.current = null;
@@ -80,6 +111,33 @@ export default function App() {
     };
   }, [modal, help]);
   useEffect(() => {
+    // Capability check only; this never opens an operating-system prompt.
+    let live = true;
+    detectBiometricSupport().then((result) => {
+      if (live)
+        setBiometricSupport({
+          status: result.available ? 'available' : 'unavailable',
+          reason: result.reason,
+          caution: result.caution || '',
+        });
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  useEffect(() => {
+    // Closing or switching the dialog (close button, Escape, overlay click,
+    // lock) cancels the biometric operation that belongs to it.
+    const op = biometricOp.current;
+    if (
+      op &&
+      ((op.kind === 'unlock' && modal !== 'unlock') ||
+        (op.kind === 'enroll' && modal !== 'biometric'))
+    )
+      cancelBiometric();
+    setBiometricError('');
+  }, [modal]);
+  useEffect(() => {
     readVault()
       .then((r) => {
         setRecord(r);
@@ -96,7 +154,54 @@ export default function App() {
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setToast(''), 3000);
   };
+  // Starts a biometric operation, superseding any outstanding one. Results
+  // are accepted only while biometricOp.current still points to this object.
+  function startBiometric(kind) {
+    cancelBiometric();
+    const op = { kind, controller: new AbortController() };
+    biometricOp.current = op;
+    setBiometricTask(kind);
+    setBiometricError('');
+    return op;
+  }
+  function endBiometric(op) {
+    if (biometricOp.current !== op) return;
+    biometricOp.current = null;
+    followUp.current = null;
+    setBiometricTask(null);
+  }
+  function cancelBiometric() {
+    const op = biometricOp.current;
+    if (!op) return;
+    biometricOp.current = null;
+    op.controller.abort();
+    // Reject a pending "Continue" wait so enrollment cannot hang holding
+    // temporary key material.
+    followUp.current?.reject(
+      new BiometricError('superseded', 'Operation cancelled'),
+    );
+    followUp.current = null;
+    setBiometricTask(null);
+  }
+  // Waits for the user's explicit click before a second enrollment ceremony.
+  function waitForFollowUp(op) {
+    return new Promise((resolve, reject) => {
+      if (biometricOp.current !== op)
+        return reject(new BiometricError('superseded', 'Operation cancelled'));
+      followUp.current = { resolve, reject };
+      setBiometricTask('enroll-confirm');
+    });
+  }
+  function continueEnrollment() {
+    const pending = followUp.current;
+    if (!pending) return;
+    followUp.current = null;
+    setBiometricTask('enroll');
+    pending.resolve();
+  }
   const lock = () => {
+    sessionRef.current++;
+    cancelBiometric();
     setKey(null);
     setData({ email: '', items: [] });
     setDraft(null);
@@ -155,8 +260,32 @@ export default function App() {
       setError(e.message);
     }
   }
+  // Shared by password and biometric unlock: enters the unlocked state and
+  // resumes a pending "save generated password" request.
+  function finishUnlock(k, content, created = false) {
+    sessionRef.current++;
+    setKey(k);
+    setData(content);
+    setModal(created ? 'setup-complete' : null);
+    if (pendingGenerated.current) {
+      setPage('Logins');
+      setDraft({
+        type: 'Logins',
+        values: { Password: pendingGenerated.current },
+        favorite: false,
+        tags: [],
+      });
+      pendingGenerated.current = null;
+    }
+  }
+  // Password setup and unlock. Each attempt re-reads storage, so unlocking
+  // uses the current vault (including changes made in another tab) rather
+  // than the copy loaded with the page. A result that arrives after the
+  // vault was already unlocked another way is discarded.
   async function enter(e) {
     e.preventDefault();
+    cancelBiometric();
+    const session = sessionRef.current;
     setBusy(true);
     setError('');
     const form = new FormData(e.currentTarget),
@@ -174,30 +303,29 @@ export default function App() {
         throw Error(
           'Use at least 12 characters with uppercase, lowercase, and digits.',
         );
+      const current = await readVault();
+      if (!record && current) {
+        // Another tab created a vault after this page loaded.
+        setRecord(current);
+        throw Error(
+          'A vault was already created in this browser. Unlock it with its master password.',
+        );
+      }
+      if (record && !current) throw Error('Vault not found.');
       const salt =
-        record?.salt || Array.from(crypto.getRandomValues(new Uint8Array(16)));
+        current?.salt || Array.from(crypto.getRandomValues(new Uint8Array(16)));
       const k = await deriveKey(pw, salt);
-      const content = record
-        ? await unseal(k, record)
+      const content = current
+        ? await unseal(k, current)
         : { email: form.get('email'), items: [] };
-      if (!record) {
+      if (sessionRef.current !== session || keyRef.current) return;
+      if (current) setRecord(current);
+      else {
         const saved = { version: 1, salt, ...(await seal(k, content)) };
         await writeVault(saved);
         setRecord(saved);
       }
-      setKey(k);
-      setData(content);
-      setModal(record ? null : 'setup-complete');
-      if (pendingGenerated.current) {
-        setPage('Logins');
-        setDraft({
-          type: 'Logins',
-          values: { Password: pendingGenerated.current },
-          favorite: false,
-          tags: [],
-        });
-        pendingGenerated.current = null;
-      }
+      finishUnlock(k, content, !current);
     } catch (e) {
       setError(
         record
@@ -218,6 +346,10 @@ export default function App() {
       const saved = {
         version: 1,
         salt: record.salt,
+        // Keep a valid biometric enrollment across ordinary saves.
+        ...(isValidEnrollment(record.biometric) && {
+          biometric: record.biometric,
+        }),
         ...(await seal(key, next)),
       };
       if (keyRef.current !== key) throw Error('Vault locked before saving.');
@@ -230,6 +362,140 @@ export default function App() {
       savingRef.current = false;
     }
   }
+  // Biometric unlock: re-reads the stored record, requests user verification,
+  // recovers the vault key from the PRF result, and decrypts the vault. The
+  // result is discarded if the dialog closed, the vault was unlocked another
+  // way, or the stored record changed during authentication.
+  async function unlockWithBiometric() {
+    if (keyRef.current || biometricOp.current || busy) return;
+    const op = startBiometric('unlock');
+    setError('');
+    const active = () => biometricOp.current === op && !keyRef.current;
+    try {
+      const current = await readVault();
+      if (!active()) return;
+      const { key: k, content } = await recoverVaultKey({
+        record: current,
+        signal: op.controller.signal,
+        isActive: active,
+      });
+      const latest = await readVault();
+      if (!active()) return;
+      if (JSON.stringify(latest) !== JSON.stringify(current))
+        throw new BiometricError('changed', 'Stored vault changed');
+      endBiometric(op);
+      setRecord(current);
+      finishUnlock(k, content);
+    } catch (e) {
+      if (biometricOp.current === op && e?.code !== 'superseded')
+        setBiometricError(biometricMessage(e));
+    } finally {
+      endBiometric(op);
+    }
+  }
+  // Enrollment: requires the unlocked session and the re-entered master
+  // password. Persists only after the self-test succeeds, using the same
+  // compare-and-swap write as ordinary saves.
+  async function enableBiometric(password) {
+    if (!key || biometricOp.current) return;
+    const op = startBiometric('enroll');
+    const session = sessionRef.current,
+      sessionKey = key,
+      base = record;
+    const active = () =>
+      biometricOp.current === op &&
+      sessionRef.current === session &&
+      keyRef.current === sessionKey;
+    let created = false;
+    // An interrupted setup cannot remove the passkey it created; say so
+    // quietly in Settings instead of leaving the user unaware of it.
+    const notePasskey = () =>
+      setBiometricNotice(
+        'Biometric setup did not finish. An unused passkey for this site may remain in your device’s password manager; you can delete it there.',
+      );
+    setBiometricNotice('');
+    try {
+      const enrollmentData = await createEnrollment({
+        password,
+        record: base,
+        userName: data.email,
+        signal: op.controller.signal,
+        isActive: active,
+        confirmFollowUp: () => waitForFollowUp(op),
+      });
+      created = true;
+      if (!active()) {
+        notePasskey();
+        return;
+      }
+      if (savingRef.current)
+        throw Error('Another save is in progress. Please try again.');
+      const next = { ...base, biometric: enrollmentData };
+      savingRef.current = true;
+      try {
+        await writeVault(next, base);
+      } finally {
+        savingRef.current = false;
+      }
+      // Committed: mirror storage, but only close the dialog if this
+      // operation still owns it.
+      setRecord(next);
+      if (biometricOp.current === op) {
+        endBiometric(op);
+        setModal(null);
+      }
+      notify('Biometric unlock is on');
+    } catch (e) {
+      if (created) e.passkeyCreated = true;
+      if (e?.passkeyCreated) notePasskey();
+      if (biometricOp.current !== op || e?.code === 'superseded') return;
+      setBiometricError(enrollmentMessage(e));
+    } finally {
+      endBiometric(op);
+    }
+  }
+  // Removes enrollment metadata atomically; vault contents are untouched.
+  async function disableBiometric() {
+    if (!key || biometricOp.current) return;
+    if (savingRef.current) {
+      notify('Another save is in progress. Please try again.');
+      return;
+    }
+    const base = record;
+    const { biometric: _removed, ...next } = base;
+    savingRef.current = true;
+    setBusy(true);
+    try {
+      await writeVault(next, base);
+      setRecord(next);
+      notify('Biometric unlock is off');
+    } catch (e) {
+      notify(e.message || 'Unable to turn off biometric unlock.');
+    } finally {
+      savingRef.current = false;
+      setBusy(false);
+    }
+  }
+  let enrollment = null,
+    enrollmentState = 'none';
+  try {
+    enrollment = parseEnrollment(record?.biometric);
+    if (enrollment) enrollmentState = 'enabled';
+  } catch {
+    enrollmentState = 'malformed';
+  }
+  const biometric = {
+    support: biometricSupport,
+    state: enrollmentState,
+    backedUp: enrollment?.backedUp ?? null,
+    task: biometricTask,
+    error: biometricError,
+    notice: biometricNotice,
+    unlock: unlockWithBiometric,
+    enable: enableBiometric,
+    continueEnrollment,
+    disable: disableBiometric,
+  };
   function saveGenerated() {
     if (!password) return;
     if (!key) {
@@ -434,6 +700,7 @@ export default function App() {
             setBusy={setBusy}
             persist={persist}
             notify={notify}
+            biometric={biometric}
           />
         ) : (
           <VaultList
@@ -477,6 +744,7 @@ export default function App() {
         draft={draft}
         setDraft={setDraft}
         notify={notify}
+        biometric={biometric}
       />
       {modal === 'setup-complete' && (
         <div className="overlay">

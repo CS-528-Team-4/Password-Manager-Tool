@@ -2281,3 +2281,18 @@ button:disabled {
     transition: none;
   }
 }
+/* Biometric unlock: outlined secondary action below the primary unlock button. */
+.setup-form .biometric-unlock,
+.auth-overlay .setup-form .biometric-unlock {
+  background: transparent;
+  border: 2px solid #469fff;
+}
+.setup-form .biometric-unlock:not(:disabled):hover {
+  background: #ffffff12;
+}
+.biometric-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}

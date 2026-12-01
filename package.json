@@ -8,6 +8,7 @@
     "build": "vite build",
     "test": "node --test",
     "test:browser": "node scripts/browser-check.mjs",
+    "test:biometric": "node scripts/biometric-check.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "preview": "vite preview"
