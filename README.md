@@ -294,7 +294,6 @@ Other differences from the reference:
 - **Per-item protection:** the reference can require the vault password before opening an individual card. This app protects the whole vault with the master password and automatic lock.
 - **Autofill:** the reference runs as a browser extension. This app demonstrates autofill only on local practice login and checkout pages.
 
-
 ## Technical references
 
 - [Web Crypto: getRandomValues](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues)
